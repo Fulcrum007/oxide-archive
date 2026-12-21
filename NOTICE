@@ -12,6 +12,9 @@ This product includes third-party software distributed under its own license:
 - lzma-rs — MIT.
 - zip — MIT.
 - sevenz-rust2 — Apache-2.0.
+- tar — MIT OR Apache-2.0.
+- flate2 — MIT OR Apache-2.0.
+- xz2 — MIT OR Apache-2.0.
 
 See THIRD_PARTY_NOTICES.md and Cargo.lock for additional notices and
 dependency details.

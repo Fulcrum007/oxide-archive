@@ -80,3 +80,6 @@ and each crate's manifest for the complete dependency tree and license texts.
 | zip | MIT |
 | sevenz-rust2 | Apache-2.0 |
 | unrar-ng / unrar-ng-sys | MIT OR Apache-2.0 |
+| tar | MIT OR Apache-2.0 |
+| flate2 | MIT OR Apache-2.0 |
+| xz2 | MIT OR Apache-2.0 |

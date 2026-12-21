@@ -64,6 +64,10 @@ pub enum ArchiveFormat {
     Zip,
     SevenZ,
     Rar,
+    Tar,
+    TarGz,
+    TarXz,
+    TarZst,
 }
 
 impl ArchiveFormat {
@@ -73,6 +77,10 @@ impl ArchiveFormat {
             Self::Zip => "Standard ZIP (.zip — Universal OS / Explorer Compatibility)",
             Self::SevenZ => "Standard 7-Zip (.7z — High-Ratio Solid Compatibility)",
             Self::Rar => "RAR Archive (.rar — Extract/List/Test Only, built-in UnRAR)",
+            Self::Tar => "POSIX TAR (.tar — Uncompressed)",
+            Self::TarGz => "Gzip TAR (.tar.gz / .tgz — Gzip Compressed)",
+            Self::TarXz => "XZ TAR (.tar.xz / .txz — XZ Compressed)",
+            Self::TarZst => "Zstandard TAR (.tar.zst / .tzst — Zstandard Compressed)",
         }
     }
 
@@ -82,7 +90,19 @@ impl ArchiveFormat {
             Self::Zip => "zip",
             Self::SevenZ => "7z",
             Self::Rar => "rar",
+            Self::Tar => "tar",
+            Self::TarGz => "tar.gz",
+            Self::TarXz => "tar.xz",
+            Self::TarZst => "tar.zst",
         }
+    }
+
+    pub fn is_tar(self) -> bool {
+        matches!(self, Self::Tar | Self::TarGz | Self::TarXz | Self::TarZst)
+    }
+
+    pub fn supports_encryption(self) -> bool {
+        matches!(self, Self::Oxz | Self::Zip | Self::SevenZ)
     }
 
     pub fn detect_from_path(path: &Path) -> Self {
@@ -96,7 +116,15 @@ impl ArchiveFormat {
                 name_lc.truncate(dot_pos);
             }
         }
-        if name_lc.ends_with(".zip") {
+        if name_lc.ends_with(".tar.gz") || name_lc.ends_with(".tgz") {
+            Self::TarGz
+        } else if name_lc.ends_with(".tar.xz") || name_lc.ends_with(".txz") {
+            Self::TarXz
+        } else if name_lc.ends_with(".tar.zst") || name_lc.ends_with(".tzst") {
+            Self::TarZst
+        } else if name_lc.ends_with(".tar") {
+            Self::Tar
+        } else if name_lc.ends_with(".zip") {
             Self::Zip
         } else if name_lc.ends_with(".7z") {
             Self::SevenZ
@@ -3663,6 +3691,9 @@ pub fn read_archive_manifest(target: &Path, password: Option<&str>) -> io::Resul
         ArchiveFormat::Zip => read_zip_manifest(target, password),
         ArchiveFormat::SevenZ => read_7z_manifest(target, password),
         ArchiveFormat::Rar => read_rar_manifest(target, password),
+        ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarXz | ArchiveFormat::TarZst => {
+            read_tar_manifest(target, fmt)
+        }
         ArchiveFormat::Oxz => {
             let (backing, volume_paths, total_len, recovery_bytes, is_sfx, is_encrypted) =
                 open_oxz_container_backing(target, password)?;
@@ -4511,6 +4542,381 @@ fn extract_rar_pipeline(
 }
 
 // ============================================================================
+// 7D. POSIX TAR / TAR.GZ / TAR.XZ / TAR.ZST BACKEND
+// ============================================================================
+
+fn open_tar_reader(path: &Path, format: ArchiveFormat) -> io::Result<Box<dyn Read>> {
+    let file = open_file_sequential(path)?;
+    let buffered = BufReader::new(file);
+    let reader: Box<dyn Read> = match format {
+        ArchiveFormat::Tar => Box::new(buffered),
+        ArchiveFormat::TarGz => Box::new(flate2::read::GzDecoder::new(buffered)),
+        ArchiveFormat::TarXz => Box::new(xz2::read::XzDecoder::new(buffered)),
+        ArchiveFormat::TarZst => Box::new(zstd::stream::Decoder::new(buffered)?),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "format is not a TAR archive",
+            ))
+        }
+    };
+    Ok(reader)
+}
+
+fn drain_reader_to_eof(reader: &mut dyn Read) -> io::Result<()> {
+    let mut sink = [0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut sink)?;
+        if read == 0 {
+            return Ok(());
+        }
+    }
+}
+
+fn transfer_tar_entry<R: Read>(
+    reader: &mut R,
+    writer: &mut dyn Write,
+    telem: &Arc<PipelineTelemetry>,
+    processed_bytes: &mut u64,
+    track: bool,
+) -> io::Result<()> {
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        if telem.cancelled.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Operation cancelled by user",
+            ));
+        }
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(());
+        }
+        writer.write_all(&buffer[..read])?;
+        if track {
+            *processed_bytes = processed_bytes.saturating_add(read as u64);
+            telem
+                .bytes_processed
+                .store(*processed_bytes, Ordering::Relaxed);
+            telem
+                .bytes_ingested
+                .store(*processed_bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+fn read_tar_manifest(target: &Path, format: ArchiveFormat) -> io::Result<ArchiveManifest> {
+    if !target.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("TAR archive '{}' not found", target.display()),
+        ));
+    }
+    let reader = open_tar_reader(target, format)?;
+    let mut archive = tar::Archive::new(reader);
+    let mut files = Vec::new();
+    for entry in archive.entries()? {
+        let entry = entry?;
+        let header = entry.header();
+        if !header.entry_type().is_file() {
+            continue;
+        }
+        let size = header.size()?;
+        let mtime_secs = header.mtime().unwrap_or(0);
+        let mode_or_attrs = header.mode().unwrap_or(0);
+        let rel_path = entry.path()?.to_string_lossy().replace('\\', "/");
+        files.push(FileEntry {
+            rel_path,
+            uncompressed_size: size,
+            solid_offset: files.len() as u64,
+            blake3_hash: [0u8; 32],
+            legacy_crc32: 0,
+            mtime_secs,
+            mode_or_attrs,
+        });
+    }
+    let mut inner = archive.into_inner();
+    drain_reader_to_eof(&mut inner)?;
+    let total_archive_bytes = fs::metadata(target)?.len();
+    Ok(ArchiveManifest {
+        format,
+        base_archive_path: target.to_path_buf(),
+        volume_paths: vec![target.to_path_buf()],
+        total_archive_bytes,
+        recovery_bytes: 0,
+        block_size: 0,
+        is_sfx: false,
+        is_encrypted: false,
+        files,
+        blocks: Vec::new(),
+    })
+}
+
+fn extract_tar_pipeline(
+    archive_path: &Path,
+    dest: &Path,
+    selected: Option<&BTreeSet<String>>,
+    verify_only: bool,
+    telem: &Arc<PipelineTelemetry>,
+    tx: &SyncSender<WorkerEvent>,
+    t0: Instant,
+    format: ArchiveFormat,
+) -> io::Result<()> {
+    let manifest = read_tar_manifest(archive_path, format)?;
+    let mut target_files = 0usize;
+    let mut total_bytes = 0u64;
+    for file in &manifest.files {
+        if selection_allows(selected, &file.rel_path) {
+            target_files += 1;
+            total_bytes = total_bytes.saturating_add(file.uncompressed_size);
+        }
+    }
+    telem.total_bytes.store(total_bytes, Ordering::Release);
+    telem.total_files.store(target_files, Ordering::Release);
+    if target_files == 0 {
+        let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
+        let summary = format!(
+            "Done (TAR) — {} 0 files in {:.2}s",
+            if verify_only { "Verified" } else { "Extracted" },
+            elapsed
+        );
+        let _ = tx.send(WorkerEvent::Log(summary.clone()));
+        let _ = tx.send(WorkerEvent::OperationFinished {
+            summary,
+            elapsed_secs: elapsed,
+        });
+        return Ok(());
+    }
+
+    if !verify_only {
+        fs::create_dir_all(dest)?;
+    }
+    let reader = open_tar_reader(archive_path, format)?;
+    let mut archive = tar::Archive::new(reader);
+    let _ = tx.send(WorkerEvent::Phase(
+        if verify_only {
+            "Verifying TAR Archive".into()
+        } else {
+            "Extracting TAR Archive".into()
+        },
+        format!("Processing {} file(s)...", target_files),
+    ));
+    let mut processed_files = 0usize;
+    let mut processed_bytes = 0u64;
+    let mut sink = io::sink();
+    for entry in archive.entries()? {
+        if telem.cancelled.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Operation cancelled by user",
+            ));
+        }
+        let mut entry = entry?;
+        let header = entry.header();
+        let is_file = header.entry_type().is_file();
+        let _entry_size = header.size()?;
+        let mtime_secs = header.mtime().unwrap_or(0);
+        let mode_or_attrs = header.mode().unwrap_or(0);
+        let rel_path = entry.path()?.to_string_lossy().replace('\\', "/");
+        if !is_file || !selection_allows(selected, &rel_path) {
+            transfer_tar_entry(&mut entry, &mut sink, telem, &mut processed_bytes, false)?;
+            continue;
+        }
+        let safe_rel = sanitize_archive_path(&rel_path)?;
+        if verify_only {
+            transfer_tar_entry(&mut entry, &mut sink, telem, &mut processed_bytes, true)?;
+        } else {
+            let out_path = dest.join(&safe_rel);
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out = BufWriter::with_capacity(1024 * 1024, File::create(&out_path)?);
+            transfer_tar_entry(&mut entry, &mut out, telem, &mut processed_bytes, true)?;
+            out.flush()?;
+            drop(out);
+            restore_file_metadata(&out_path, mtime_secs, mode_or_attrs);
+        }
+        processed_files += 1;
+        telem
+            .files_processed
+            .store(processed_files, Ordering::Relaxed);
+    }
+    let mut inner = archive.into_inner();
+    drain_reader_to_eof(&mut inner)?;
+
+    let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
+    let summary = format!(
+        "Done (TAR) — {} {} files ({}) in {:.2}s ({:.1} MB/s)",
+        if verify_only { "Verified" } else { "Extracted" },
+        processed_files,
+        format_bytes(processed_bytes),
+        elapsed,
+        (processed_bytes as f64 / (1024.0 * 1024.0)) / elapsed
+    );
+    let _ = tx.send(WorkerEvent::Log(summary.clone()));
+    let _ = tx.send(WorkerEvent::OperationFinished {
+        summary,
+        elapsed_secs: elapsed,
+    });
+    Ok(())
+}
+
+fn write_tar_archive<W: Write>(
+    writer: W,
+    staged_files: &[(PathBuf, String, u64)],
+    telem: &Arc<PipelineTelemetry>,
+    tx: &SyncSender<WorkerEvent>,
+) -> io::Result<W> {
+    let mut builder = tar::Builder::new(writer);
+    builder.follow_symlinks(false);
+    let mut processed_files = 0usize;
+    let mut processed_bytes = 0u64;
+    for (abs_path, rel_path, size) in staged_files {
+        if telem.cancelled.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Operation cancelled by user",
+            ));
+        }
+        let _ = tx.send(WorkerEvent::Phase(
+            "TAR Packaging".into(),
+            format!("Packing: {}", rel_path),
+        ));
+        builder
+            .append_path_with_name(abs_path, Path::new(rel_path.as_str()))
+            .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("TAR append error for '{}': {}", rel_path, e),
+            )
+        })?;
+        processed_files += 1;
+        processed_bytes = processed_bytes.saturating_add(*size);
+        telem
+            .files_processed
+            .store(processed_files, Ordering::Relaxed);
+        telem
+            .bytes_processed
+            .store(processed_bytes, Ordering::Relaxed);
+        telem
+            .bytes_ingested
+            .store(processed_bytes, Ordering::Relaxed);
+    }
+    builder
+        .into_inner()
+        .map_err(|e| io::Error::new(e.kind(), format!("TAR finish error: {}", e)))
+}
+
+fn compress_tar_pipeline(
+    staged_files: &[(PathBuf, String, u64)],
+    out_archive: &Path,
+    format: ArchiveFormat,
+    preset: CompressionPreset,
+    telem: &Arc<PipelineTelemetry>,
+    tx: &SyncSender<WorkerEvent>,
+    t0: Instant,
+) -> io::Result<ArchiveManifest> {
+    if let Some(parent) = out_archive.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let _ = tx.send(WorkerEvent::Phase(
+        format!("TAR Packaging (.{})", format.extension()),
+        format!("Packing {} files...", staged_files.len()),
+    ));
+    let file = File::create(out_archive)?;
+    let buffered = BufWriter::with_capacity(1024 * 1024, file);
+    let (gz_level, xz_level, zstd_level) = match preset {
+        CompressionPreset::Store => (0u32, 0u32, 1i32),
+        CompressionPreset::FastZstd => (1, 2, 3),
+        CompressionPreset::BalancedZstd => (6, 6, 9),
+        CompressionPreset::UltraHybridRace => (9, 9, 15),
+    };
+    match format {
+        ArchiveFormat::Tar => {
+            let mut inner = write_tar_archive(buffered, staged_files, telem, tx)?;
+            inner.flush()?;
+        }
+        ArchiveFormat::TarGz => {
+            let encoder =
+                flate2::write::GzEncoder::new(buffered, flate2::Compression::new(gz_level));
+            let encoder = write_tar_archive(encoder, staged_files, telem, tx)?;
+            let mut inner = encoder.finish()?;
+            inner.flush()?;
+        }
+        ArchiveFormat::TarXz => {
+            let encoder = xz2::write::XzEncoder::new(buffered, xz_level);
+            let encoder = write_tar_archive(encoder, staged_files, telem, tx)?;
+            let mut inner = encoder.finish()?;
+            inner.flush()?;
+        }
+        ArchiveFormat::TarZst => {
+            let encoder = zstd::stream::Encoder::new(buffered, zstd_level)?;
+            let encoder = write_tar_archive(encoder, staged_files, telem, tx)?;
+            let mut inner = encoder.finish()?;
+            inner.flush()?;
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "format is not a TAR archive",
+            ))
+        }
+    }
+
+    let final_size = fs::metadata(out_archive)?.len();
+    telem.bytes_written.store(final_size, Ordering::Release);
+    let total_in = telem.bytes_processed.load(Ordering::Acquire);
+    let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
+    let mut files = Vec::with_capacity(staged_files.len());
+    for (abs_path, rel_path, size) in staged_files {
+        let metadata = fs::metadata(abs_path).ok();
+        let mtime_secs = metadata
+            .as_ref()
+            .and_then(|md| md.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        files.push(FileEntry {
+            rel_path: rel_path.clone(),
+            uncompressed_size: *size,
+            solid_offset: files.len() as u64,
+            blake3_hash: [0u8; 32],
+            legacy_crc32: 0,
+            mtime_secs,
+            mode_or_attrs: 0,
+        });
+    }
+    let summary = format!(
+        "Done (TAR) — Packed {} files ({} -> {} | {:.2}:1) in {:.2}s ({:.1} MB/s)",
+        files.len(),
+        format_bytes(total_in),
+        format_bytes(final_size),
+        total_in as f64 / final_size.max(1) as f64,
+        elapsed,
+        (total_in as f64 / (1024.0 * 1024.0)) / elapsed
+    );
+    let _ = tx.send(WorkerEvent::Log(summary.clone()));
+    let _ = tx.send(WorkerEvent::OperationFinished {
+        summary,
+        elapsed_secs: elapsed,
+    });
+    Ok(ArchiveManifest {
+        format,
+        base_archive_path: out_archive.to_path_buf(),
+        volume_paths: vec![out_archive.to_path_buf()],
+        total_archive_bytes: final_size,
+        recovery_bytes: 0,
+        block_size: 0,
+        is_sfx: false,
+        is_encrypted: false,
+        files,
+        blocks: Vec::new(),
+    })
+}
+
+// ============================================================================
 // 8. MULTI-READER SOLID COMPRESSION (64K DICT CARRY) & PARALLEL EXTRACTION
 // ============================================================================
 
@@ -4809,6 +5215,17 @@ pub fn compress_archive_pipeline(
     }
     if format == ArchiveFormat::SevenZ {
         return compress_7z_pipeline(&staged_files, out_archive, password, telem, tx, t0);
+    }
+    if format.is_tar() {
+        return compress_tar_pipeline(
+            &staged_files,
+            out_archive,
+            format,
+            preset,
+            telem,
+            tx,
+            t0,
+        );
     }
     let block_size = preset.block_size();
     let est_blocks = ((total_bytes as usize + block_size - 1) / block_size).max(1);
@@ -5348,6 +5765,19 @@ pub fn extract_archive_pipeline(
         ArchiveFormat::Rar => {
             return extract_rar_pipeline(archive, dest, selected, verify_only, password, telem, tx, t0);
         }
+        ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarXz | ArchiveFormat::TarZst => {
+            let format = ArchiveFormat::detect_from_path(archive);
+            return extract_tar_pipeline(
+                archive,
+                dest,
+                selected,
+                verify_only,
+                telem,
+                tx,
+                t0,
+                format,
+            );
+        }
         ArchiveFormat::Oxz => {}
     }
     let (backing, volume_paths, total_len, recovery_bytes, is_sfx, is_encrypted) =
@@ -5693,6 +6123,22 @@ struct StagedItem {
     size_bytes: u64,
 }
 
+fn file_digest_label(format: ArchiveFormat, file: &FileEntry) -> String {
+    match format {
+        ArchiveFormat::Oxz => format!(
+            "B3:{:02X}{:02X}{:02X}{:02X}",
+            file.blake3_hash[0],
+            file.blake3_hash[1],
+            file.blake3_hash[2],
+            file.blake3_hash[3]
+        ),
+        ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarXz | ArchiveFormat::TarZst => {
+            "--".to_string()
+        }
+        _ => format!("CRC:{:08X}", file.legacy_crc32),
+    }
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
         format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
@@ -5738,7 +6184,42 @@ fn rewrite_output_extension(current_path: &str, fmt: ArchiveFormat, split: Volum
     } else {
         fmt.extension()
     };
-    p.with_extension(target_ext).to_string_lossy().to_string()
+    let mut name = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Archive")
+        .to_string();
+    loop {
+        let lower = name.to_ascii_lowercase();
+        let mut stripped = false;
+        for suffix in [
+            ".tar.gz", ".tar.xz", ".tar.zst", ".tgz", ".txz", ".tzst", ".oxz", ".zip", ".7z",
+            ".rar", ".exe",
+        ] {
+            if lower.ends_with(suffix) {
+                name.truncate(name.len() - suffix.len());
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            if let Some(dot) = lower.rfind('.') {
+                let ext = &lower[dot + 1..];
+                if !ext.is_empty() && ext.chars().all(|c| c.is_ascii_digit()) {
+                    name.truncate(dot);
+                    stripped = true;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    if name.is_empty() {
+        name.push_str("Archive");
+    }
+    let new_name = format!("{}.{}", name, target_ext);
+    p.with_file_name(new_name).to_string_lossy().to_string()
 }
 
 /// Overwrites a `String`'s backing heap allocation with zeros before clearing its length.
@@ -5954,16 +6435,9 @@ impl OxideArchiveApp {
         }
         if added > 0 {
             if self.staged_items.len() == 1 {
-                if let Some(stem) = self.staged_items[0].path.file_stem().and_then(|s| s.to_str()) {
-                    if let Some(parent) = self.staged_items[0].path.parent() {
-                        let ext = if self.format == ArchiveFormat::Oxz && self.split.is_sfx() {
-                            "exe"
-                        } else {
-                            self.format.extension()
-                        };
-                        self.output_path_str = parent.join(format!("{}.{}", stem, ext)).to_string_lossy().to_string();
-                    }
-                }
+                let source = self.staged_items[0].path.clone();
+                self.output_path_str =
+                    rewrite_output_extension(&source.to_string_lossy(), self.format, self.split);
             }
             self.mode = WorkspaceMode::PackStaging;
             self.active_item_detail = format!("Added {} item(s) — {} checked for compression.", added, self.checked_staged_count());
@@ -6592,6 +7066,10 @@ impl eframe::App for OxideArchiveApp {
                                         ui.selectable_value(&mut self.format, ArchiveFormat::Oxz, ArchiveFormat::Oxz.label());
                                         ui.selectable_value(&mut self.format, ArchiveFormat::Zip, ArchiveFormat::Zip.label());
                                         ui.selectable_value(&mut self.format, ArchiveFormat::SevenZ, ArchiveFormat::SevenZ.label());
+                                        ui.selectable_value(&mut self.format, ArchiveFormat::Tar, ArchiveFormat::Tar.label());
+                                        ui.selectable_value(&mut self.format, ArchiveFormat::TarGz, ArchiveFormat::TarGz.label());
+                                        ui.selectable_value(&mut self.format, ArchiveFormat::TarXz, ArchiveFormat::TarXz.label());
+                                        ui.selectable_value(&mut self.format, ArchiveFormat::TarZst, ArchiveFormat::TarZst.label());
                                     });
                                 if self.format != prev_fmt {
                                     if self.format != ArchiveFormat::Oxz {
@@ -6599,6 +7077,9 @@ impl eframe::App for OxideArchiveApp {
                                         self.recovery = RecoveryRedundancy::None;
                                     } else if self.recovery == RecoveryRedundancy::None {
                                         self.recovery = RecoveryRedundancy::Percent5;
+                                    }
+                                    if !self.format.supports_encryption() {
+                                        self.clear_password_state();
                                     }
                                     self.output_path_str = rewrite_output_extension(&self.output_path_str, self.format, self.split);
                                 }
@@ -6657,7 +7138,7 @@ impl eframe::App for OxideArchiveApp {
                                             ui.selectable_value(&mut self.recovery, RecoveryRedundancy::Percent10, RecoveryRedundancy::Percent10.label());
                                         });
                                 }
-                                {
+                                if self.format.supports_encryption() {
                                     ui.add_space(6.0_f32);
                                     ui.label(egui::RichText::new("Password Encryption (AES-256 / ChaCha20):").color(pal.text_muted).size(11.5_f32));
                                     ui.horizontal(|ui| {
@@ -6706,7 +7187,8 @@ impl eframe::App for OxideArchiveApp {
                                     }
                                 }
                                 ui.add_space(10.0_f32);
-                                let passwords_mismatch = !self.password_str.is_empty()
+                                let passwords_mismatch = self.format.supports_encryption()
+                                    && !self.password_str.is_empty()
                                     && self.password_str != self.password_confirm_str;
                                 let checked_count = self.checked_staged_count();
                                 if !is_busy {
@@ -6784,6 +7266,7 @@ impl eframe::App for OxideArchiveApp {
                                         ui.label(egui::RichText::new("• .zip: Universal OS & Explorer interchange").size(11.0_f32).color(pal.text_muted));
                                         ui.label(egui::RichText::new("• .7z: Standard 7-Zip LZMA2 interoperability").size(11.0_f32).color(pal.text_muted));
                                         ui.label(egui::RichText::new("• .rar: Extract/list/test only (built-in UnRAR)").size(11.0_f32).color(pal.text_muted));
+                                        ui.label(egui::RichText::new("• .tar / .tar.gz / .tar.xz / .tar.zst: Portable POSIX TAR archives").size(11.0_f32).color(pal.text_muted));
                                     });
                             }
                             WorkspaceMode::ArchiveBrowser => {
@@ -6808,6 +7291,10 @@ impl eframe::App for OxideArchiveApp {
                                                 ArchiveFormat::Zip => "Standard ZIP",
                                                 ArchiveFormat::SevenZ => "Standard 7-Zip",
                                                 ArchiveFormat::Rar => "RAR (Extract/Test Only)",
+                                                ArchiveFormat::Tar => "POSIX TAR",
+                                                ArchiveFormat::TarGz => "TAR.GZ (Gzip)",
+                                                ArchiveFormat::TarXz => "TAR.XZ (XZ)",
+                                                ArchiveFormat::TarZst => "TAR.ZST (Zstandard)",
                                             };
                                             ui.label(egui::RichText::new(format!("• Format: {}", fmt_str)).size(11.0_f32).strong());
                                             ui.label(egui::RichText::new(format!("• Total Files: {}", m.files.len())).size(11.0_f32));
@@ -7230,6 +7717,10 @@ impl eframe::App for OxideArchiveApp {
                                             ArchiveFormat::Zip => "Standard ZIP",
                                             ArchiveFormat::SevenZ => "Standard 7-Zip",
                                             ArchiveFormat::Rar => "RAR (Extract/Test Only)",
+                                            ArchiveFormat::Tar => "POSIX TAR",
+                                            ArchiveFormat::TarGz => "TAR.GZ (Gzip)",
+                                            ArchiveFormat::TarXz => "TAR.XZ (XZ)",
+                                            ArchiveFormat::TarZst => "TAR.ZST (Zstandard)",
                                         };
                                         let banner_text = format!(
                                             "[{}] {}  |  Volumes: {}  |  Recovery: {}  |  {}{}",
@@ -7512,14 +8003,7 @@ impl eframe::App for OxideArchiveApp {
                                             } else {
                                                 egui::Color32::TRANSPARENT
                                             };
-                                            let digest_str = if m.format == ArchiveFormat::Oxz {
-                                                format!(
-                                                    "B3:{:02X}{:02X}{:02X}{:02X}",
-                                                    f.blake3_hash[0], f.blake3_hash[1], f.blake3_hash[2], f.blake3_hash[3]
-                                                )
-                                            } else {
-                                                format!("CRC:{:08X}", f.legacy_crc32)
-                                            };
+                                            let digest_str = file_digest_label(m.format, f);
                                             egui::Frame::none()
                                                 .fill(row_bg)
                                                 .rounding(3.0_f32)
@@ -7576,14 +8060,7 @@ impl eframe::App for OxideArchiveApp {
                                             } else {
                                                 egui::Color32::TRANSPARENT
                                             };
-                                            let digest_str = if m.format == ArchiveFormat::Oxz {
-                                                format!(
-                                                    "B3:{:02X}{:02X}{:02X}{:02X}",
-                                                    f.blake3_hash[0], f.blake3_hash[1], f.blake3_hash[2], f.blake3_hash[3]
-                                                )
-                                            } else {
-                                                format!("CRC:{:08X}", f.legacy_crc32)
-                                            };
+                                            let digest_str = file_digest_label(m.format, f);
                                             egui::Frame::none()
                                                 .fill(row_bg)
                                                 .rounding(3.0_f32)
@@ -7754,6 +8231,7 @@ impl eframe::App for OxideArchiveApp {
                         ui.label("• .zip — Standard ZIP64 read/write with Deflate or Store compression and AES-256 encryption.");
                         ui.label("• .7z — Standard 7-Zip read/write with LZMA2 and AES-256 encryption.");
                         ui.label("• .rar — Read-only support: list, test and extract RAR archives with the built-in UnRAR library. RAR creation is intentionally not supported.");
+                        ui.label("• .tar / .tar.gz / .tar.xz / .tar.zst — Portable POSIX TAR archives with optional gzip, XZ, or Zstandard compression.");
                         ui.add_space(8.0_f32);
 
                         ui.label(egui::RichText::new("Integrity & Security").strong().size(13.0_f32));
@@ -8124,6 +8602,10 @@ Formats:
   .oxz  Read/write/repair — native high-integrity container
   .zip  Read/write — standard ZIP64 with optional AES-256 encryption
   .7z   Read/write — standard 7-Zip with optional AES-256 encryption
+  .tar  Read/write — uncompressed POSIX TAR
+  .tar.gz / .tgz    Read/write — Gzip-compressed TAR
+  .tar.xz / .txz    Read/write — XZ-compressed TAR
+  .tar.zst / .tzst  Read/write — Zstandard-compressed TAR
   .rar  Read/list/test/extract only — built-in UnRAR library
 
 Shell Integration:
@@ -8133,9 +8615,11 @@ Shell Integration:
 Compression Options (a):
   -p=<password>             Encrypt archive (ChaCha20-BLAKE3 for .oxz / AES-256 for .zip and .7z)
   -m=<preset>               Preset: store | fast | balanced | ultra (default: ultra)
-  -f=<format>               Format: oxz | zip | 7z (default: auto from extension; .rar is read-only)
+  -f=<format>               Format: oxz | zip | 7z | tar | tar.gz | tar.xz | tar.zst
+                            (aliases: tgz | txz | tzst; .rar is read-only)
   -s=<split>                Split volumes: 100m | 700m | 4g | sfx (default: single)
   -r=<percentage>           Reed-Solomon recovery parity: 0 | 3 | 5 | 10 (default: 5 for .oxz)
+  Note: TAR formats do not support encryption; -p is ignored.
 
 Extraction Options (x, t, l, r):
   -o=<folder>               Output directory for extraction
@@ -8158,6 +8642,7 @@ Exit Codes:
 Examples:
   oxide-archive a backup.oxz ./src ./assets -m=ultra -r=5 -p=SecretPass
   oxide-archive a release.zip ./dist -m=balanced -p=SecretPass
+  oxide-archive a source.tar.gz ./src -m=balanced
   oxide-archive x backup.oxz -o=./output -p=SecretPass
   oxide-archive l backup.oxz
   oxide-archive t backup.oxz
@@ -8249,6 +8734,10 @@ fn run_cli(args: &[String]) -> io::Result<()> {
                 "zip" => format_override = Some(ArchiveFormat::Zip),
                 "7z" => format_override = Some(ArchiveFormat::SevenZ),
                 "rar" => format_override = Some(ArchiveFormat::Rar),
+                "tar" => format_override = Some(ArchiveFormat::Tar),
+                "tar.gz" | "tgz" => format_override = Some(ArchiveFormat::TarGz),
+                "tar.xz" | "txz" => format_override = Some(ArchiveFormat::TarXz),
+                "tar.zst" | "tzst" => format_override = Some(ArchiveFormat::TarZst),
                 _ => eprintln!("Warning: unknown format '{}', auto-detecting", val),
             }
         } else if arg.starts_with("-s=") || (arg == "-s" && i + 1 < args.len()) {
@@ -8295,6 +8784,10 @@ fn run_cli(args: &[String]) -> io::Result<()> {
                 ArchiveFormat::Zip => "Standard ZIP Archive",
                 ArchiveFormat::SevenZ => "Standard 7-Zip Archive",
                 ArchiveFormat::Rar => "RAR Archive (Extract/List/Test Only)",
+                ArchiveFormat::Tar => "POSIX TAR Archive",
+                ArchiveFormat::TarGz => "Gzip TAR Archive",
+                ArchiveFormat::TarXz => "XZ TAR Archive",
+                ArchiveFormat::TarZst => "Zstandard TAR Archive",
             };
             println!("--------------------------------------------------------------------------------");
             println!("Format:      {}", fmt_name);
@@ -8313,11 +8806,7 @@ fn run_cli(args: &[String]) -> io::Result<()> {
             for f in &m.files {
                 total_uncompressed += f.uncompressed_size;
                 let date_str = format_unix_timestamp(f.mtime_secs);
-                let digest_str = if m.format == ArchiveFormat::Oxz {
-                    format!("B3:{:02X}{:02X}{:02X}{:02X}", f.blake3_hash[0], f.blake3_hash[1], f.blake3_hash[2], f.blake3_hash[3])
-                } else {
-                    format!("CRC:{:08X}", f.legacy_crc32)
-                };
+                let digest_str = file_digest_label(m.format, f);
                 let mode_str = if f.mode_or_attrs != 0 {
                     format!("0x{:04X}", f.mode_or_attrs)
                 } else {
@@ -8431,6 +8920,14 @@ fn run_cli(args: &[String]) -> io::Result<()> {
                     io::ErrorKind::Unsupported,
                     "RAR creation is not supported — .rar archives are list/test/extract only. Choose .oxz, .zip, or .7z.",
                 ));
+            }
+            if !format.supports_encryption()
+                && password.as_deref().is_some_and(|pwd| !pwd.is_empty())
+            {
+                eprintln!(
+                    "Warning: encryption is not supported for .{} archives; the -p option is ignored.",
+                    format.extension()
+                );
             }
             if format_override.is_some() && ArchiveFormat::detect_from_path(&archive_path) != format {
                 eprintln!(
@@ -9128,6 +9625,131 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn archive_format_detection_handles_tar_variants() {
+        assert_eq!(ArchiveFormat::detect_from_path(Path::new("a.tar")), ArchiveFormat::Tar);
+        assert_eq!(ArchiveFormat::detect_from_path(Path::new("a.tar.gz")), ArchiveFormat::TarGz);
+        assert_eq!(ArchiveFormat::detect_from_path(Path::new("a.tgz")), ArchiveFormat::TarGz);
+        assert_eq!(ArchiveFormat::detect_from_path(Path::new("a.tar.xz")), ArchiveFormat::TarXz);
+        assert_eq!(ArchiveFormat::detect_from_path(Path::new("a.txz")), ArchiveFormat::TarXz);
+        assert_eq!(ArchiveFormat::detect_from_path(Path::new("a.tar.zst")), ArchiveFormat::TarZst);
+        assert_eq!(ArchiveFormat::detect_from_path(Path::new("a.tzst")), ArchiveFormat::TarZst);
+    }
+
+    #[test]
+    fn output_extension_rewrites_multi_part_extensions() {
+        assert_eq!(
+            rewrite_output_extension("Backup.oxz", ArchiveFormat::TarGz, VolumeSplitOption::SingleFile),
+            "Backup.tar.gz"
+        );
+        assert_eq!(
+            rewrite_output_extension("Backup.tar.gz", ArchiveFormat::Zip, VolumeSplitOption::SingleFile),
+            "Backup.zip"
+        );
+        assert_eq!(
+            rewrite_output_extension("Backup.tar.zst", ArchiveFormat::Oxz, VolumeSplitOption::SingleFile),
+            "Backup.oxz"
+        );
+        assert_eq!(
+            rewrite_output_extension("Backup.oxz.001", ArchiveFormat::Oxz, VolumeSplitOption::SingleFile),
+            "Backup.oxz"
+        );
+        assert_eq!(
+            rewrite_output_extension("Backup.tar.xz", ArchiveFormat::Oxz, VolumeSplitOption::SelfExtractingExe),
+            "Backup.exe"
+        );
+    }
+
+    #[test]
+    fn tar_formats_roundtrip_and_verify() {
+        let root = std::env::temp_dir().join(format!(
+            "oxide-archive-tar-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let src = root.join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        let hello = b"hello tar world".to_vec();
+        let data: Vec<u8> = (0..40_000usize).map(|i| (i % 251) as u8).collect();
+        fs::write(src.join("hello.txt"), &hello).unwrap();
+        fs::write(src.join("sub").join("data.bin"), &data).unwrap();
+        fs::write(src.join("empty.txt"), b"").unwrap();
+
+        for format in [
+            ArchiveFormat::Tar,
+            ArchiveFormat::TarGz,
+            ArchiveFormat::TarXz,
+            ArchiveFormat::TarZst,
+        ] {
+            let archive = root.join(format!("archive.{}", format.extension()));
+            let telem = Arc::new(PipelineTelemetry::new());
+            let (tx, _rx) = sync_channel::<WorkerEvent>(256);
+            let manifest = compress_archive_pipeline(
+                &[src.clone()],
+                &archive,
+                format,
+                CompressionPreset::BalancedZstd,
+                VolumeSplitOption::SingleFile,
+                RecoveryRedundancy::None,
+                None,
+                &telem,
+                &tx,
+            )
+            .unwrap();
+            assert_eq!(manifest.format, format);
+            assert_eq!(manifest.files.len(), 3);
+
+            let listed = read_archive_manifest(&archive, None).unwrap();
+            assert_eq!(listed.format, format);
+            assert!(listed.files.iter().any(|f| f.rel_path == "src/hello.txt"));
+
+            let out = root.join(format!("out_{}", format.extension().replace('.', "_")));
+            let telem_out = Arc::new(PipelineTelemetry::new());
+            let (tx_out, _rx_out) = sync_channel::<WorkerEvent>(256);
+            extract_archive_pipeline(&archive, &out, None, false, None, &telem_out, &tx_out)
+                .unwrap();
+            assert_eq!(fs::read(out.join("src").join("hello.txt")).unwrap(), hello);
+            assert_eq!(
+                fs::read(out.join("src").join("sub").join("data.bin")).unwrap(),
+                data
+            );
+            assert_eq!(
+                fs::read(out.join("src").join("empty.txt")).unwrap(),
+                Vec::<u8>::new()
+            );
+
+            let telem_test = Arc::new(PipelineTelemetry::new());
+            let (tx_test, _rx_test) = sync_channel::<WorkerEvent>(256);
+            extract_archive_pipeline(&archive, &root, None, true, None, &telem_test, &tx_test)
+                .unwrap();
+
+            let selected: BTreeSet<String> = ["src/sub/data.bin".to_string()].into_iter().collect();
+            let out_sel = root.join(format!(
+                "sel_{}",
+                format.extension().replace('.', "_")
+            ));
+            let telem_sel = Arc::new(PipelineTelemetry::new());
+            let (tx_sel, _rx_sel) = sync_channel::<WorkerEvent>(256);
+            extract_archive_pipeline(
+                &archive,
+                &out_sel,
+                Some(&selected),
+                false,
+                None,
+                &telem_sel,
+                &tx_sel,
+            )
+            .unwrap();
+            assert!(out_sel.join("src").join("sub").join("data.bin").is_file());
+            assert!(!out_sel.join("src").join("hello.txt").exists());
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

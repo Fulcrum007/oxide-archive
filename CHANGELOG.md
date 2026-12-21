@@ -2,6 +2,17 @@
 
 All notable changes to Oxide Archive are documented here.
 
+## [2.2.0] - 2026-12-21
+
+### Added
+
+- Portable TAR archive support for reading and writing:
+  `.tar`, `.tar.gz` / `.tgz`, `.tar.xz` / `.txz`, and `.tar.zst` / `.tzst`.
+- TAR listing, integrity testing, selective extraction, and permission/mtime
+  preservation.
+- CLI format overrides for all TAR variants.
+- Multi-part archive extension handling when rewriting output filenames.
+
 ## [2.1.0] - 2026-12-21
 
 ### Added

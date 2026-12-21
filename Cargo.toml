@@ -1,9 +1,9 @@
 [package]
 name = "oxide-archive"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 authors = ["Fulcrum007"]
-description = "Multi-format archive manager and self-healing backup engine (.oxz, .zip, .7z, read-only .rar)"
+description = "Multi-format archive manager and self-healing backup engine (.oxz, .zip, .7z, .tar*, read-only .rar)"
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/Fulcrum007/oxide-archive"
@@ -20,6 +20,9 @@ lzma-rs = "0.3"
 zip = { version = "2.2", default-features = false, features = ["deflate", "aes-crypto", "time"] }
 sevenz-rust2 = { version = "0.10", default-features = false, features = ["compress", "aes256"] }
 unrar-ng = "0.7"
+tar = "0.4"
+flate2 = "1"
+xz2 = "0.1"
 
 [profile.release]
 opt-level = 3

@@ -19,8 +19,9 @@
 Oxide Archive is a desktop and command-line archiver built for people who want
 ordinary archive interoperability **and** serious backup integrity in the same
 tool. It reads and writes `.zip`, `.7z`, and the native self-healing `.oxz`
-format, and it can list, test, and extract `.rar` archives through the built-in
-UnRAR library.
+format, creates and extracts portable `.tar`, `.tar.gz`, `.tar.xz`, and
+`.tar.zst` archives, and can list, test, and extract `.rar` archives through
+the built-in UnRAR library.
 
 It combines a clean egui desktop interface with a headless CLI, hardware-aware
 I/O tuning, BLAKE3 verification, authenticated encryption, and Reed-Solomon
@@ -30,8 +31,9 @@ recovery records.
 
 ## Why Oxide Archive?
 
-- **One tool, multiple formats.** Create standard `.zip` and `.7z` archives for
-  interoperability, or use `.oxz` when integrity and recoverability matter.
+- **One tool, multiple formats.** Create standard `.zip`, `.7z`, and `.tar*`
+  archives for interoperability, or use `.oxz` when integrity and
+  recoverability matter.
 - **Self-healing backups.** `.oxz` archives can carry Cauchy GF(2^8)
   Reed-Solomon parity shards and can be repaired from damaged 64 KiB shards.
 - **Security by default.** `.oxz` uses ChaCha20-BLAKE3 authenticated encryption;
@@ -43,15 +45,15 @@ recovery records.
 
 ## Feature Matrix
 
-| Capability | `.oxz` | `.zip` | `.7z` | `.rar` |
-| --- | :---: | :---: | :---: | :---: |
-| Create archive | Yes | Yes | Yes | No |
-| Extract / list / test | Yes | Yes | Yes | Yes |
-| Password encryption | Yes | Yes | Yes | Extract only |
-| Integrity verification | BLAKE3 | CRC32 | CRC | CRC / UnRAR test |
-| Split volumes / SFX | Yes | No | No | No |
-| Reed-Solomon repair | Yes | No | No | No |
-| Solid compression | Yes | No | Yes (read) | Yes (read) |
+| Capability | `.oxz` | `.zip` | `.7z` | `.tar*` | `.rar` |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| Create archive | Yes | Yes | Yes | Yes | No |
+| Extract / list / test | Yes | Yes | Yes | Yes | Yes |
+| Password encryption | Yes | Yes | Yes | No | Extract only |
+| Integrity verification | BLAKE3 | CRC32 | CRC | TAR/stream checks | CRC / UnRAR test |
+| Split volumes / SFX | Yes | No | No | No | No |
+| Reed-Solomon repair | Yes | No | No | No | No |
+| Solid compression | Yes | No | Yes (read) | No | Yes (read) |
 
 ## Highlights
 
@@ -69,6 +71,8 @@ recovery records.
 
 - **ZIP:** ZIP64 read/write, Deflate/Store compression, AES-256 encryption.
 - **7-Zip:** LZMA2 read/write, AES-256 encrypted archives.
+- **TAR family:** uncompressed `.tar`, Gzip `.tar.gz`/`.tgz`, XZ
+  `.tar.xz`/`.txz`, and Zstandard `.tar.zst`/`.tzst` read/write.
 - **RAR:** read-only listing, integrity testing, and extraction powered by the
   built-in UnRAR library. RAR creation is intentionally not supported.
 
@@ -133,6 +137,11 @@ oxide-archive a backup.oxz .\src .\assets -m=ultra -r=5 -p=SecretPass
 # Create a standard ZIP
 oxide-archive a release.zip .\dist -m=balanced -p=SecretPass
 
+# Create portable TAR archives
+oxide-archive a source.tar.gz .\src -m=balanced
+oxide-archive a source.tar.xz .\src -m=ultra
+oxide-archive a source.tar.zst .\src -m=balanced
+
 # Extract, list, test, repair
 oxide-archive x backup.oxz -o=.\output -p=SecretPass
 oxide-archive l backup.oxz
@@ -167,11 +176,12 @@ Run `oxide-archive --help` for the complete CLI reference.
 | --- | --- | --- |
 | `-p=<password>` | Password string | none |
 | `-m=<preset>` | `store`, `fast`, `balanced`, `ultra` | `ultra` |
-| `-f=<format>` | `oxz`, `zip`, `7z` | auto from extension |
+| `-f=<format>` | `oxz`, `zip`, `7z`, `tar`, `tar.gz`/`tgz`, `tar.xz`/`txz`, `tar.zst`/`tzst` | auto from extension |
 | `-s=<split>` | `100m`, `700m`, `4g`, `sfx` | single file |
 | `-r=<percentage>` | `0`, `3`, `5`, `10` | `5` for `.oxz` |
 
-`-s` and `-r` apply to `.oxz` only. RAR files are read-only.
+`-s` and `-r` apply to `.oxz` only. RAR files are read-only. TAR archives do
+not support password encryption.
 
 ### Extraction options (`x`, `t`, `l`, `r`)
 
@@ -213,6 +223,20 @@ oxide-archive x backup.oxz docs/readme.md -o=.\output
 
 Use these when interoperability is the priority. Oxide Archive can create and
 extract both formats, including password-protected archives using AES-256.
+
+### `.tar`, `.tar.gz`, `.tar.xz`, `.tar.zst`
+
+Portable POSIX TAR archives are supported for reading and writing. Oxide
+Archive preserves file permissions and modification times where the host
+filesystem permits:
+
+- `.tar` — uncompressed POSIX TAR.
+- `.tar.gz` / `.tgz` — Gzip-compressed TAR.
+- `.tar.xz` / `.txz` — XZ-compressed TAR.
+- `.tar.zst` / `.tzst` — Zstandard-compressed TAR.
+
+TAR archives have no native password encryption, split-volume, or recovery
+features.
 
 ### `.rar`
 
@@ -295,6 +319,8 @@ into the application.
 ## Known Limitations
 
 - `.rar` creation is not supported.
+- TAR archives do not support password encryption, volume splitting, or
+  Reed-Solomon repair.
 - `.oxz` is the only format with built-in Reed-Solomon repair and volume
   splitting.
 - Native file-picker integration is Windows-focused; the CLI is the most
@@ -322,4 +348,5 @@ Third-party components, including UnRAR, remain under their own licenses. See
 
 **Fulcrum007**
 
-Built with Rust, egui/eframe, BLAKE3, Zstandard, LZMA2, ZIP, 7-Zip, and UnRAR.
+Built with Rust, egui/eframe, BLAKE3, Zstandard, LZMA2, ZIP, 7-Zip, UnRAR,
+tar, gzip, and XZ.
