@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows build and tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and test
+        run: |
+          cargo test --release
+          cargo build --release
+      - name: Upload Windows binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: oxide-archive-windows-x64
+          path: target/release/oxide-archive.exe

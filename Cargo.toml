@@ -1,0 +1,29 @@
+[package]
+name = "oxide-archive"
+version = "2.1.0"
+edition = "2021"
+authors = ["Fulcrum007"]
+description = "Multi-format archive manager and self-healing backup engine (.oxz, .zip, .7z, read-only .rar)"
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/Fulcrum007/oxide-archive"
+homepage = "https://github.com/Fulcrum007/oxide-archive"
+keywords = ["archive", "compression", "backup", "encryption", "egui"]
+categories = ["command-line-utilities", "compression", "gui"]
+rust-version = "1.85"
+
+[dependencies]
+eframe = "0.27"
+blake3 = "1.5"
+zstd = "0.13"
+lzma-rs = "0.3"
+zip = { version = "2.2", default-features = false, features = ["deflate", "aes-crypto", "time"] }
+sevenz-rust2 = { version = "0.10", default-features = false, features = ["compress", "aes256"] }
+unrar-ng = "0.7"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

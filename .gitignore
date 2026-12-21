@@ -1,0 +1,8 @@
+/target/
+*.pdb
+*.log
+oxide_archive_crash.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

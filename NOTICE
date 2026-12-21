@@ -1,0 +1,17 @@
+Oxide Archive
+Copyright (C) 2026 Fulcrum007
+
+This product includes third-party software distributed under its own license:
+
+- UnRAR (RARLAB) — used for read-only RAR archive listing, testing, and
+  extraction. See THIRD_PARTY_NOTICES.md for the full UnRAR license.
+- unrar-ng / unrar-ng-sys — MIT OR Apache-2.0.
+- eframe / egui — MIT OR Apache-2.0.
+- blake3 — CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception.
+- zstd — BSD-3-Clause.
+- lzma-rs — MIT.
+- zip — MIT.
+- sevenz-rust2 — Apache-2.0.
+
+See THIRD_PARTY_NOTICES.md and Cargo.lock for additional notices and
+dependency details.
